@@ -1,0 +1,24 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.ipynb_checkpoints/
+
+# No data, labels, field geometry, weights or results in this public repo.
+data/
+results/
+runs/
+*.tif
+*.npy
+*.npz
+*.pt
+*.geojson
+*.kml
+labels*.csv
+!templates/labels_template.csv
+configs/local*.yaml
+.env
+.env.*

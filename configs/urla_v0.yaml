@@ -1,0 +1,86 @@
+# Urla 2026, dataset v0. Paths point at private Drive folders (Colab mount).
+study_year: 2026
+
+paths:
+  season_dir: /content/drive/MyDrive/sentinel-crop-pipeline/urla_season_2026
+  # Field polygons (EPSG:4326, property `field_id`). One or more files.
+  field_geometries:
+    - /content/drive/MyDrive/sentinel-crop-pipeline/urla_survey_20261109/inventory/agricultural_use_candidates.geojson
+    - /content/drive/MyDrive/sentinel-crop-pipeline/urla_survey_20261109/inventory/manual_reference_candidates.geojson
+  # Non-agricultural reference polygons (forest, water, built-up) for labels.negative_class.
+  negative_geometries:
+    - /content/drive/MyDrive/sentinel-crop-pipeline/urla_survey_20261109/inventory/osm_nonfarm_context.geojson
+  # Verified label table (templates/labels_template.csv). Used when labels.source = verified.
+  labels_csv: /content/drive/MyDrive/sentinel-crop-pipeline/labels/labels_2026.csv
+  # Optional review table with a `visual_review` column; rows matching
+  # labels.exclude_review_values are dropped.
+  review_csv: /content/drive/MyDrive/sentinel-crop-pipeline/urla_survey_20261109/inventory/field_inventory_review.csv
+  dataset_dir: /content/drive/MyDrive/sentinel-crop-pipeline/datasets/urla_v0
+  results_dir: /content/drive/MyDrive/sentinel-crop-pipeline/results/urla_v0
+  checkpoint_dir: /content/drive/MyDrive/sentinel-crop-pipeline/checkpoints
+
+classes:            # index 0..n-1 in this order
+  - bag
+  - zeytinlik_meyvelik
+  - yillik_tarla_sebze
+  - tarim_disi          # forest, water, built-up: lets the model map a whole scene
+
+labels:
+  source: weak      # weak | verified
+  # Weak labels: unverified map/producer claims. Rehearsal only, never a result.
+  weak_rules:
+    - {property: candidate_crop_type, values: [grape, üzüm], class: bag}
+    - {property: candidate_crop_type, values: [olive, zeytin], class: zeytinlik_meyvelik}
+    - {property: source_landuse, values: [vineyard], class: bag}
+    - {property: source_landuse, values: [orchard], class: zeytinlik_meyvelik}
+    - {property: source_landuse, values: [farmland], class: yillik_tarla_sebze}
+  negative_class: tarim_disi
+  exclude_review_values: ["dışla / yeniden çiz"]
+
+sampling:
+  interior_buffer_m: 7.1   # keep only pixels whose full footprint is inside the field
+  min_field_pixels: 10
+  max_invalid_dates_frac: 0.5
+  max_pixels_per_field: 400   # pixel table only; U-Net patches keep every pixel
+
+split:
+  folds: 5
+  block_size_m: 2560       # fields in one block (or overlapping) stay in one fold
+  seed: 42
+
+patches:
+  size: 128
+  stride: 128
+  max_negative_only: 30    # cap on patches that hold only non-farm reference pixels
+
+bands_10m: [B02, B03, B04, B08]
+bands_20m: [B05, B06, B07, B8A, B11, B12]
+scl_valid: [4, 5, 6, 7]
+
+rf:
+  n_estimators: 400
+  min_samples_leaf: 2
+
+tempcnn:
+  epochs: 60
+  batch_size: 256
+  lr: 0.001
+  hidden: 64
+  dropout: 0.3
+
+# Sized for a 40 GB GPU (A100). On 16 GB use: unet.base_width=32 pastis.batch_size=4
+# pastis.max_dates=16 (the same base_width must be used for pre-training and fine-tuning).
+pastis:
+  epochs: 100
+  batch_size: 8
+  lr: 0.001
+  max_dates: 32
+  workers: 8
+  val_every: 5
+
+unet:
+  epochs: 80
+  batch_size: 8
+  lr: 0.0005
+  base_width: 64
+  pretrained: null         # checkpoint from agri_unet.pastis
