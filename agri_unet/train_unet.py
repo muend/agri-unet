@@ -16,7 +16,7 @@ import torch.nn.functional as F
 from . import IGNORE
 from .features import reflectance
 from .metrics import evaluate, save_report
-from .models import TemporalUNet
+from .models import TemporalUNet, head_parents
 from .train_pixel import class_weights, repeat
 
 
@@ -43,26 +43,51 @@ def augment(x, valid, y, rng):
     return x, valid, y
 
 
+def finite_state(state: dict) -> bool:
+    return all(torch.isfinite(v).all() for v in state.values() if v.is_floating_point())
+
+
 def train_model(model, batches, n_classes, epochs, lr, weights, device, log=print):
-    """`batches(epoch)` yields dicts with x, valid, doy, y (and optional date_mask)."""
+    """`batches(epoch)` yields dicts with x, valid, doy, y (and optional date_mask).
+
+    A non-finite loss never reaches the weights: the batch is dropped, mixed
+    precision is switched off, the last healthy weights are restored and the
+    learning rate is halved on repeats.
+    """
+    import copy
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, max(epochs, 1))
     w = torch.as_tensor(weights, dtype=torch.float32, device=device)
     amp = str(device).startswith("cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
+    good, bad_total = copy.deepcopy(model.state_dict()), 0
     for epoch in range(epochs):
         model.train()
-        total, steps = 0.0, 0
+        total, steps, bad = 0.0, 0, 0
         for batch in batches(epoch):
             batch = {k: v.to(device) for k, v in batch.items()}
             if (batch["y"] != IGNORE).sum() == 0:
                 continue
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             with torch.autocast("cuda", enabled=amp):
                 logits = model(batch["x"], batch["valid"], batch["doy"],
                                batch.get("date_mask"))
                 loss = F.cross_entropy(logits.float(), batch["y"], weight=w,
                                        ignore_index=IGNORE)
+            if not torch.isfinite(loss):
+                bad, bad_total = bad + 1, bad_total + 1
+                model.load_state_dict(good)
+                if amp:
+                    amp, scaler = False, torch.amp.GradScaler("cuda", enabled=False)
+                    log("    non-finite loss: mixed precision switched off, weights restored")
+                else:
+                    for g in opt.param_groups:
+                        g["lr"] *= 0.5
+                    log("    non-finite loss: weights restored, learning rate halved")
+                if bad_total > 20:
+                    log("    training stopped: loss keeps diverging; last healthy weights kept")
+                    return model
+                continue
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -70,8 +95,12 @@ def train_model(model, batches, n_classes, epochs, lr, weights, device, log=prin
             scaler.update()
             total, steps = total + loss.item(), steps + 1
         sched.step()
+        if bad == 0 and finite_state(model.state_dict()):
+            good = copy.deepcopy(model.state_dict())
         if (epoch + 1) % 10 == 0 or epoch == epochs - 1:
             log(f"    epoch {epoch + 1}/{epochs}: loss {total / max(steps, 1):.4f}")
+    if not finite_state(model.state_dict()):
+        model.load_state_dict(good)
     return model
 
 
@@ -83,8 +112,8 @@ def predict(model, x, valid, doy, device, batch_size=4) -> np.ndarray:
         xb = torch.from_numpy(reflectance(x[i:i + batch_size])).to(device)
         vb = torch.from_numpy(valid[i:i + batch_size]).to(device)
         db = torch.from_numpy(doy.astype(np.int64))[None].expand(len(xb), -1).to(device)
-        out.append(model(xb, vb, db).argmax(dim=1).cpu().numpy())
-    return np.concatenate(out)
+        out.append(torch.softmax(model(xb, vb, db).float(), dim=1).cpu().numpy())
+    return np.concatenate(out)          # [N, K, H, W] probabilities
 
 
 def load_pretrained(model, path: str | Path, log=print) -> None:
@@ -95,6 +124,35 @@ def load_pretrained(model, path: str | Path, log=print) -> None:
     ok = {k: v for k, v in state.items() if k in own and v.shape == own[k].shape}
     model.load_state_dict(ok, strict=False)
     log(f"  loaded {len(ok)}/{len(own)} tensors from {path}")
+
+
+def build_model(in_channels: int, classes: list[str], p: dict, device, log=print):
+    """U-Net for `classes`; with a fine-class checkpoint it keeps the fine head.
+
+    Returns (model, provenance) where provenance holds what must travel with the
+    weights: trained_on and, for a fine head, the fine classes and their groups.
+    """
+    ckpt = torch.load(p["pretrained"], map_location="cpu") if p.get("pretrained") else {}
+    parents = head_parents(ckpt, classes)
+    model = TemporalUNet(in_channels, len(classes), p["base_width"], parents=parents).to(device)
+    keep = {"trained_on": list(ckpt.get("trained_on", []))}
+    if parents is not None:
+        keep.update(fine_classes=ckpt["fine_classes"], fine_parents=ckpt["fine_parents"])
+        log(f"  fine head kept: {len(parents)} fine classes under {len(classes)} groups")
+    if ckpt:
+        load_pretrained(model, p["pretrained"], log)
+    return model, keep
+
+
+def report_name(p: dict) -> str:
+    return ("unet_pretrained" if p.get("pretrained") else "unet") + str(p.get("name_suffix") or "")
+
+
+def freeze_encoder(model, log=print) -> None:
+    """Keep the pre-trained per-date encoder fixed; only fusion, decoder and head adapt."""
+    for q in model.enc.parameters():
+        q.requires_grad_(False)
+    log("  encoder frozen")
 
 
 def make_batches(x, valid, y_train, train_idx, doy, batch_size, rng):
@@ -133,11 +191,8 @@ def fit_final(cfg: dict, log=print) -> Path:
     rng = np.random.default_rng(seed)
     y_train = label_mask(field, field_class, np.ones(len(field_class), dtype=bool))
     train_idx = np.arange(len(x))
-    model = TemporalUNet(x.shape[2], len(classes), p["base_width"]).to(device)
-    trained_on = []
-    if p.get("pretrained"):
-        load_pretrained(model, p["pretrained"], log)
-        trained_on = list(torch.load(p["pretrained"], map_location="cpu").get("trained_on", []))
+    model, keep = build_model(x.shape[2], classes, p, device, log)
+    trained_on = keep.pop("trained_on")
     weights = class_weights(y_train[y_train != IGNORE], len(classes))
     train_model(model, make_batches(x, valid, y_train, train_idx, doy, p["batch_size"], rng),
                 len(classes), p["epochs"], p["lr"], weights, device, log)
@@ -146,7 +201,7 @@ def fit_final(cfg: dict, log=print) -> Path:
     out = Path(cfg["paths"]["checkpoint_dir"]) / "final_unet.pt"
     out.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"model": model.state_dict(), "classes": classes,
-                "base_width": p["base_width"],
+                "base_width": p["base_width"], **keep,
                 "trained_on": trained_on + [f"local fields ({manifest['label_source']} labels)"],
                 "label_source": manifest["label_source"], "epochs": p["epochs"]}, out)
     log(f"final model saved: {out}")
@@ -163,7 +218,7 @@ def cross_validate(cfg: dict, log=print) -> dict:
     seed = cfg["split"]["seed"]
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    y_true, y_pred, f_all = [], [], []
+    y_true, y_prob, f_all = [], [], []
     for k in np.unique(field_fold):
         torch.manual_seed(seed + int(k))
         rng = np.random.default_rng(seed + int(k))
@@ -176,32 +231,36 @@ def cross_validate(cfg: dict, log=print) -> dict:
         if not len(train_idx) or not len(test_idx):
             continue
 
-        model = TemporalUNet(x.shape[2], n_classes, p["base_width"]).to(device)
-        if p.get("pretrained"):
-            load_pretrained(model, p["pretrained"], log)
+        model, _ = build_model(x.shape[2], classes, p, device, log)
+        if p.get("pretrained") and p.get("freeze_encoder"):
+            freeze_encoder(model, log)
         weights = class_weights(y_train[y_train != IGNORE], n_classes)
         batches = make_batches(x, valid, y_train, train_idx, doy, p["batch_size"], rng)
         train_model(model, batches, n_classes, p["epochs"], p["lr"], weights, device, log)
         pred = predict(model, x[test_idx], valid[test_idx], doy, device, p["batch_size"])
         sel = test_sel[test_idx]
         y_true.append(field_class[field[test_idx][sel]])
-        y_pred.append(pred[sel])
+        y_prob.append(pred.transpose(0, 2, 3, 1)[sel])
         f_all.append(field[test_idx][sel])
 
-    y_true, y_pred, f_all = map(np.concatenate, (y_true, y_pred, f_all))
-    result = evaluate(y_true, y_pred, f_all, field_class, classes)
+    y_true, y_prob, f_all = map(np.concatenate, (y_true, y_prob, f_all))
+    result = evaluate(y_true, y_prob.argmax(axis=1), f_all, field_class, classes,
+                      y_prob, cfg["labels"].get("negative_class"))
     manifest = json.loads((Path(cfg["paths"]["dataset_dir"]) / "manifest.json")
                           .read_text(encoding="utf-8"))
-    name = "unet_pretrained" if p.get("pretrained") else "unet"
+    name = report_name(p)
     meta = {"model": name, "label_source": manifest["label_source"],
             "folds": int(field_fold.max()) + 1, "fields": int(len(field_class)),
             "patches": int(len(x)), "dates": manifest["dates"],
-            "pretrained": p.get("pretrained"), "epochs": p["epochs"],
+            "pretrained": p.get("pretrained"), "epochs": p["epochs"], "lr": p["lr"],
+            "freeze_encoder": bool(p.get("freeze_encoder")),
             "note": "fixed epoch budget; no model selection on the test fold"}
     save_report(cfg["paths"]["results_dir"], name, result, classes, meta)
     log(f"{name}: field macro F1 {result['field']['macro_f1']}, "
         f"pixel macro F1 {result['pixel']['macro_f1']}, "
-        f"pixel macro IoU {result['pixel']['macro_iou']}")
+        f"pixel macro IoU {result['pixel']['macro_iou']}"
+        + (f", crop-type field macro F1 {result['crop_field']['macro_f1']}"
+           if "crop_field" in result else ""))
     return result
 
 
@@ -220,8 +279,7 @@ def main(argv=None) -> int:
     if args.final:
         fit_final(cfg)
     else:
-        name = "unet_pretrained" if cfg["unet"].get("pretrained") else "unet"
-        repeat(cross_validate, cfg, name, args.seeds)
+        repeat(cross_validate, cfg, report_name(cfg["unet"]), args.seeds)
     return 0
 
 

@@ -49,20 +49,49 @@ def field_vote(field: np.ndarray, y_pred: np.ndarray, n_classes: int):
     return ids, voted
 
 
-def evaluate(y_true, y_pred, field, field_class, classes: list[str]) -> dict:
-    """Pixel-level and field-level scores for one set of predictions."""
+LEVELS = ("field", "pixel", "crop_field", "crop_pixel")
+
+
+def evaluate(y_true, y_pred, field, field_class, classes: list[str],
+             proba: np.ndarray | None = None, negative: str | None = None) -> dict:
+    """Pixel-level and field-level scores for one set of predictions.
+
+    With class probabilities [N, K] and a negative (non-farm) class, two more
+    levels answer "which crop, given that this is a field": only pixels of crop
+    fields are scored and the prediction is the most likely *crop* class.
+    """
     n = len(classes)
     ids, voted = field_vote(field, y_pred, n)
-    return {"pixel": scores(confusion(y_true, y_pred, n), classes),
-            "field": scores(confusion(field_class[ids], voted, n), classes)}
+    out = {"pixel": scores(confusion(y_true, y_pred, n), classes),
+           "field": scores(confusion(field_class[ids], voted, n), classes)}
+    if proba is not None and negative in classes and len(classes) > 2:
+        crop_idx = [i for i, c in enumerate(classes) if c != negative]
+        crop_classes = [classes[i] for i in crop_idx]
+        lut = np.full(n, -1, dtype=np.int64)
+        lut[crop_idx] = np.arange(len(crop_idx))
+        sel = lut[y_true] >= 0
+        if sel.any():
+            sub = proba[sel][:, crop_idx].argmax(axis=1)
+            ids, voted = field_vote(field[sel], sub, len(crop_idx))
+            out["crop_pixel"] = scores(confusion(lut[y_true[sel]], sub, len(crop_idx)),
+                                       crop_classes)
+            out["crop_field"] = scores(confusion(lut[field_class[ids]], voted, len(crop_idx)),
+                                       crop_classes)
+            out["crop_classes"] = crop_classes
+    return out
 
 
 def pool(results: list[dict], classes: list[str]) -> dict:
     """Combine repeated runs: summed confusion matrices plus per-run spread."""
     out = {}
-    for level in ("pixel", "field"):
+    crop_classes = next((r["crop_classes"] for r in results if "crop_classes" in r), None)
+    if crop_classes:
+        out["crop_classes"] = crop_classes
+    for level in LEVELS:
+        if not all(level in r for r in results):
+            continue
         cm = sum(np.array(r[level]["confusion"]) for r in results)
-        out[level] = scores(cm, classes)
+        out[level] = scores(cm, crop_classes if level.startswith("crop_") else classes)
         f1 = [r[level]["macro_f1"] for r in results if r[level]["macro_f1"] is not None]
         out[level]["runs_macro_f1"] = f1
         out[level]["runs_macro_f1_mean"] = round(float(np.mean(f1)), 4) if f1 else None
@@ -78,17 +107,22 @@ def save_report(out_dir: str | Path, name: str, result: dict, classes: list[str]
     (out_dir / f"{name}.json").write_text(
         json.dumps({"meta": meta, **result}, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    titles = {"field": "field level (all classes)", "pixel": "pixel level (all classes)",
+              "crop_field": "crop type among crop fields, field level",
+              "crop_pixel": "crop type among crop fields, pixel level"}
     lines = [f"# {name}", ""]
     if meta.get("label_source") == "weak":
         lines += ["> Weak (unverified) labels: pipeline rehearsal, not a result.", ""]
-    for level in ("field", "pixel"):
+    levels = [lv for lv in LEVELS if lv in result]
+    for level in levels:
         s = result[level]
+        names = result["crop_classes"] if level.startswith("crop_") else classes
         spread = (f" (runs: {s['runs_macro_f1_mean']} ± {s['runs_macro_f1_std']})"
                   if s.get("runs_macro_f1") else "")
-        lines += [f"## {level} level: macro F1 {s['macro_f1']}{spread}, "
+        lines += [f"## {titles[level]}: macro F1 {s['macro_f1']}{spread}, "
                   f"macro IoU {s['macro_iou']}, accuracy {s['accuracy']}", "",
                   "| class | precision | recall | F1 | IoU | support |", "|---|---|---|---|---|---|"]
-        for c in classes:
+        for c in names:
             p = s["per_class"][c]
             lines.append(f"| {c} | {p['precision']} | {p['recall']} | {p['f1']} | "
                          f"{p['iou']} | {p['support']} |")
@@ -101,17 +135,19 @@ def save_report(out_dir: str | Path, name: str, result: dict, classes: list[str]
         import matplotlib.pyplot as plt
     except ImportError:
         return out_dir / f"{name}.json"
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.6))
-    for ax, level in zip(axes, ("field", "pixel")):
+    shown = [lv for lv in ("field", "pixel", "crop_field") if lv in result]
+    fig, axes = plt.subplots(1, len(shown), figsize=(5.5 * len(shown), 4.6), squeeze=False)
+    for ax, level in zip(axes[0], shown):
+        names = result["crop_classes"] if level.startswith("crop_") else classes
         cm = np.array(result[level]["confusion"])
         ax.imshow(cm, cmap="Blues")
         ax.set_title(f"{name} · {level}")
-        ax.set_xticks(range(len(classes)), classes, rotation=30, ha="right")
-        ax.set_yticks(range(len(classes)), classes)
+        ax.set_xticks(range(len(names)), names, rotation=30, ha="right")
+        ax.set_yticks(range(len(names)), names)
         ax.set_xlabel("prediction")
         ax.set_ylabel("reference")
-        for i in range(len(classes)):
-            for j in range(len(classes)):
+        for i in range(len(names)):
+            for j in range(len(names)):
                 ax.text(j, i, int(cm[i, j]), ha="center", va="center",
                         color="white" if cm[i, j] > cm.max() / 2 else "black")
     fig.tight_layout()

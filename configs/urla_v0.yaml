@@ -42,6 +42,7 @@ sampling:
   min_field_pixels: 10
   max_invalid_dates_frac: 0.5
   max_pixels_per_field: 400   # pixel table only; U-Net patches keep every pixel
+  max_pixels_per_negative: 100
 
 split:
   folds: 5
@@ -73,7 +74,7 @@ tempcnn:
 pastis:
   epochs: 100
   batch_size: 8
-  lr: 0.001
+  lr: 0.0005
   max_dates: 32
   workers: 8
   val_every: 5

@@ -22,7 +22,7 @@ import torch
 
 from . import BAND_ORDER, IGNORE
 from .features import reflectance
-from .models import TemporalUNet
+from .models import TemporalUNet, head_parents
 from .season import grid_of, list_dates, read_date
 
 BANDS_10M = ["B02", "B03", "B04", "B08"]
@@ -35,7 +35,8 @@ PALETTE = {"bag": (142, 68, 173), "zeytinlik_meyvelik": (39, 174, 96),
 def load_checkpoint(path, device):
     ckpt = torch.load(path, map_location="cpu")
     classes = list(ckpt["classes"])
-    model = TemporalUNet(len(BAND_ORDER), len(classes), ckpt.get("base_width", 32))
+    model = TemporalUNet(len(BAND_ORDER), len(classes), ckpt.get("base_width", 32),
+                         parents=head_parents(ckpt, classes))
     model.load_state_dict(ckpt["model"])
     meta = {k: ckpt[k] for k in ("trained_on", "label_source", "epochs") if k in ckpt}
     return model.to(device).eval(), classes, meta
@@ -206,7 +207,8 @@ def run(season_dir, checkpoint, out_dir, fields_paths=None, cfg=None, score_tag=
                 fc[i] = classes.index(labels[ids[i]])
             sel = (index >= 0) & (cls != IGNORE)
             sel &= fc[np.clip(index, 0, None)] >= 0
-            result = evaluate(fc[index[sel]], cls[sel].astype(np.int64), index[sel], fc, classes)
+            result = evaluate(fc[index[sel]], cls[sel].astype(np.int64), index[sel], fc, classes,
+                              prob[:, sel].T, cfg["labels"].get("negative_class"))
             saw_local = any("local fields" in s for s in ckpt_meta.get("trained_on", []))
             meta = {"model": score_tag, "label_source": source, **ckpt_meta,
                     "fields": int(len(np.unique(index[sel]))), "pixels": int(sel.sum()),
@@ -217,6 +219,8 @@ def run(season_dir, checkpoint, out_dir, fields_paths=None, cfg=None, score_tag=
             save_report(out_dir, score_tag, result, classes, meta)
             summary["score"] = {"tag": score_tag, "held_out": not saw_local,
                                 "field_macro_f1": result["field"]["macro_f1"],
+                                "crop_field_macro_f1": result.get("crop_field", {})
+                                .get("macro_f1"),
                                 "pixel_macro_iou": result["pixel"]["macro_iou"]}
 
     (out_dir / "map_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False),
