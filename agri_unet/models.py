@@ -50,8 +50,20 @@ class TemporalUNet(nn.Module):
 
     EXTRA = 3     # valid flag, sin(doy), cos(doy)
 
-    def __init__(self, in_channels: int, n_classes: int, base_width: int = 32):
+    def __init__(self, in_channels: int, n_classes: int, base_width: int = 32,
+                 parents: list[int] | None = None):
+        """`parents` turns the head into a fine-class head: one output per fine class,
+        `parents[i]` being the group (0..n_classes-1) of fine class i, or -1 for none.
+        forward() still returns the n_classes group logits, so coarse labels can
+        train a fine head; `fine=True` returns the fine logits."""
         super().__init__()
+        self.parents = None
+        if parents is not None:
+            if set(range(n_classes)) - set(parents):
+                raise ValueError("every class group needs at least one fine class")
+            self.parents = [int(q) for q in parents]
+        n_out = len(parents) if parents is not None else n_classes
+        self.n_classes = n_classes
         w = base_width
         widths = [w, 2 * w, 4 * w, 8 * w]
         self.enc = nn.ModuleList()
@@ -64,9 +76,21 @@ class TemporalUNet(nn.Module):
                                  for i in range(3, 0, -1)])
         self.dec = nn.ModuleList([_conv_block(2 * widths[i - 1], widths[i - 1])
                                   for i in range(3, 0, -1)])
-        self.head = nn.Conv2d(w, n_classes, 1)
+        self.head = nn.Conv2d(w, n_out, 1)
 
-    def forward(self, x, valid, doy, date_mask=None):
+    def group_logits(self, logits):
+        """Fine logits [B, F, H, W] -> group logits [B, K, H, W].
+
+        log-sum-exp over the children: softmax of the result is the summed
+        probability of each group among the grouped fine classes.
+        """
+        if self.parents is None:
+            return logits
+        par = torch.as_tensor(self.parents, device=logits.device)
+        return torch.stack([torch.logsumexp(logits[:, par == g].float(), dim=1)
+                            for g in range(self.n_classes)], dim=1)
+
+    def forward(self, x, valid, doy, date_mask=None, fine=False):
         b, t, c, h, w = x.shape
         if date_mask is None:
             date_mask = torch.ones(b, t, dtype=torch.bool, device=x.device)
@@ -93,4 +117,18 @@ class TemporalUNet(nn.Module):
         out = skips[-1]
         for up, dec, skip in zip(self.up, self.dec, reversed(skips[:-1])):
             out = dec(torch.cat([up(out), skip], dim=1))
-        return self.head(out)
+        logits = self.head(out)
+        return logits if fine else self.group_logits(logits)
+
+
+def head_parents(ckpt: dict, classes: list[str]) -> list[int] | None:
+    """Group index of each fine class stored in a checkpoint; None for a plain head.
+
+    Also None when a class of `classes` has no fine class under it: the head is
+    then re-initialised as a plain one.
+    """
+    names = ckpt.get("fine_parents")
+    if not names:
+        return None
+    parents = [classes.index(n) if n in classes else -1 for n in names]
+    return None if set(range(len(classes))) - set(parents) else parents

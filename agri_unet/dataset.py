@@ -23,6 +23,9 @@ from .labels import field_labels, load_fields, load_negatives
 from .season import grid_of, list_dates, read_date
 
 
+BUILDER_VERSION = 2      # bump when folds or sampling change; run_all rebuilds on mismatch
+
+
 # -- geometry -----------------------------------------------------------------
 
 def project_fields(fields, labels, crs, buffer_m: float):
@@ -67,8 +70,16 @@ def rasterize_fields(projected, transform, width, height, min_pixels: int):
     return lut[index], kept        # index -1 maps to lut[-1] == -1
 
 
-def field_groups(projected, field_ids, origin, block_size_m: float) -> np.ndarray:
-    """Group id per field: same spatial block or overlapping polygons share a group."""
+def field_groups(projected, field_ids, origin, block_size_m: float,
+                 is_negative: np.ndarray | None = None) -> np.ndarray:
+    """Group id per field: same spatial block or overlapping polygons share a group.
+
+    Negative (non-farm) reference polygons are grouped by block only. They can be
+    kilometres wide; letting them link everything they touch would merge most
+    fields into one group. Pixels shared with a field are dropped at rasterisation.
+    """
+    if is_negative is None:
+        is_negative = np.zeros(len(field_ids), dtype=bool)
     parent = list(range(len(field_ids)))
 
     def find(a):
@@ -88,8 +99,10 @@ def field_groups(projected, field_ids, origin, block_size_m: float) -> np.ndarra
             union(i, blocks[key])
         blocks[key] = i
     for i, a in enumerate(field_ids):
+        if is_negative[i]:
+            continue
         for j in range(i + 1, len(field_ids)):
-            if projected[a][1].intersects(projected[field_ids[j]][1]):
+            if not is_negative[j] and projected[a][1].intersects(projected[field_ids[j]][1]):
                 union(i, j)
     roots = sorted({find(i) for i in range(len(field_ids))})
     return np.array([roots.index(find(i)) for i in range(len(field_ids))], dtype=np.int32)
@@ -178,13 +191,13 @@ def build(cfg: dict, log=print) -> dict:
     if not field_ids:
         raise ValueError("no labelled field has enough interior pixels on this grid")
     field_class = np.array([classes.index(labels[f]) for f in field_ids], dtype=np.int64)
+    is_negative = np.array([f in negatives for f in field_ids])
     groups = field_groups(projected, field_ids, (transform.c, transform.f),
-                          cfg["split"]["block_size_m"])
+                          cfg["split"]["block_size_m"], is_negative)
     folds = assign_folds(field_class, groups, cfg["split"]["folds"], cfg["split"]["seed"])
 
     rows, cols = np.nonzero(field_index >= 0)
     size, stride = cfg["patches"]["size"], cfg["patches"]["stride"]
-    is_negative = np.array([f in negatives for f in field_ids])
     windows = patch_windows(field_index, size, stride, is_negative,
                             cfg["patches"].get("max_negative_only"), cfg["split"]["seed"])
     n_t, n_c = len(dates), len(BAND_ORDER)
@@ -204,12 +217,14 @@ def build(cfg: dict, log=print) -> dict:
 
     keep = px_valid.mean(axis=1) >= 1 - samp["max_invalid_dates_frac"]
     pixel_field = field_index[rows, cols]
-    cap = samp.get("max_pixels_per_field")
-    if cap:      # stop a few very large fields from dominating the pixel table
+    cap_field = samp.get("max_pixels_per_field")
+    cap_neg = samp.get("max_pixels_per_negative", cap_field)
+    if cap_field or cap_neg:   # stop a few very large polygons from dominating the table
         rng = np.random.default_rng(cfg["split"]["seed"])
         for i in range(len(field_ids)):
+            cap = cap_neg if is_negative[i] else cap_field
             idx = np.nonzero(keep & (pixel_field == i))[0]
-            if len(idx) > cap:
+            if cap and len(idx) > cap:
                 keep[rng.choice(idx, size=len(idx) - cap, replace=False)] = False
     doy = np.array([d.doy for d in dates], dtype=np.int16)
     np.savez_compressed(
@@ -233,6 +248,7 @@ def build(cfg: dict, log=print) -> dict:
     fold_table = [{c: int(((folds == k) & (field_class == i)).sum())
                    for i, c in enumerate(classes)} for k in range(int(folds.max()) + 1)]
     manifest = {
+        "builder_version": BUILDER_VERSION,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "label_source": source,
         "label_warning": ("weak labels are unverified map/producer claims; "

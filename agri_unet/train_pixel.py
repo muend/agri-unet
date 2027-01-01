@@ -26,13 +26,15 @@ def class_weights(y: np.ndarray, n_classes: int) -> np.ndarray:
     return w.astype(np.float32)
 
 
-def fit_predict_rf(x_tr, y_tr, x_te, cfg, seed):
+def fit_predict_rf(x_tr, y_tr, x_te, cfg, seed, n_classes):
     from sklearn.ensemble import RandomForestClassifier
     rf = RandomForestClassifier(
         n_estimators=cfg["rf"]["n_estimators"], min_samples_leaf=cfg["rf"]["min_samples_leaf"],
         class_weight="balanced", n_jobs=-1, random_state=seed)
     rf.fit(x_tr.reshape(len(x_tr), -1), y_tr)
-    return rf.predict(x_te.reshape(len(x_te), -1))
+    proba = np.zeros((len(x_te), n_classes), dtype=np.float32)
+    proba[:, rf.classes_] = rf.predict_proba(x_te.reshape(len(x_te), -1))
+    return proba
 
 
 def fit_predict_tempcnn(x_tr, y_tr, x_te, cfg, seed, n_classes, log=print):
@@ -73,7 +75,7 @@ def fit_predict_tempcnn(x_tr, y_tr, x_te, cfg, seed, n_classes, log=print):
     preds = []
     with torch.no_grad():
         for i in range(0, len(xe), 4096):
-            preds.append(model(xe[i:i + 4096].to(device)).argmax(dim=1).cpu())
+            preds.append(torch.softmax(model(xe[i:i + 4096].to(device)), dim=1).cpu())
     return torch.cat(preds).numpy()
 
 
@@ -84,18 +86,19 @@ def cross_validate(cfg: dict, model: str, log=print) -> dict:
     y, field = data["y"].astype(np.int64), data["field"]
     fold_of_pixel = data["field_fold"][field]
     seed = cfg["split"]["seed"]
-    pred = np.full(len(y), -1, dtype=np.int64)
+    proba = np.zeros((len(y), len(classes)), dtype=np.float32)
     for k in np.unique(fold_of_pixel):
         tr, te = fold_of_pixel != k, fold_of_pixel == k
         log(f"  fold {k}: train {tr.sum()} px / {len(np.unique(field[tr]))} fields, "
             f"test {te.sum()} px / {len(np.unique(field[te]))} fields")
         if model == "rf":
-            pred[te] = fit_predict_rf(x[tr], y[tr], x[te], cfg, seed)
+            proba[te] = fit_predict_rf(x[tr], y[tr], x[te], cfg, seed, len(classes))
         elif model == "tempcnn":
-            pred[te] = fit_predict_tempcnn(x[tr], y[tr], x[te], cfg, seed, len(classes), log)
+            proba[te] = fit_predict_tempcnn(x[tr], y[tr], x[te], cfg, seed, len(classes), log)
         else:
             raise ValueError(f"unknown model {model}")
-    result = evaluate(y, pred, field, data["field_class"], classes)
+    result = evaluate(y, proba.argmax(axis=1), field, data["field_class"], classes,
+                      proba, cfg["labels"].get("negative_class"))
     manifest = json.loads((Path(cfg["paths"]["dataset_dir"]) / "manifest.json")
                           .read_text(encoding="utf-8"))
     meta = {"model": model, "label_source": manifest["label_source"],
@@ -105,7 +108,9 @@ def cross_validate(cfg: dict, model: str, log=print) -> dict:
     save_report(cfg["paths"]["results_dir"], model, result, classes, meta)
     log(f"{model}: field macro F1 {result['field']['macro_f1']}, "
         f"pixel macro F1 {result['pixel']['macro_f1']}, "
-        f"pixel macro IoU {result['pixel']['macro_iou']}")
+        f"pixel macro IoU {result['pixel']['macro_iou']}"
+        + (f", crop-type field macro F1 {result['crop_field']['macro_f1']}"
+           if "crop_field" in result else ""))
     return result
 
 
